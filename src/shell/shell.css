@@ -111,8 +111,9 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .statusbar .path { max-width: 40%; }
 .statusbar .link:hover { color: var(--fg); }
 
-/* ── 历史版本：叠在画布右侧的浮层，不占宽度（开关时画布不重新排版）── */
-.history { position: absolute; z-index: 6; top: 10px; right: 10px; width: 300px; max-width: calc(100% - 20px); max-height: calc(100% - 20px); display: flex; flex-direction: column; border-radius: 12px; background: var(--panel); box-shadow: 0 12px 40px rgba(0,0,0,.16), 0 0 0 .5px var(--line); outline: none; }
+/* ── 历史版本：叠在画布右侧的浮层，不占宽度（开关时画布不重新排版）。
+   让开 Excalidraw 右上角的素材库按钮（下沿约 53px）和右下角的帮助按钮，右边距和它们对齐 ── */
+.history { position: absolute; z-index: 6; top: 64px; right: 16px; width: 300px; max-width: calc(100% - 32px); max-height: calc(100% - 128px); display: flex; flex-direction: column; border-radius: 12px; background: var(--panel); box-shadow: 0 12px 40px rgba(0,0,0,.16), 0 0 0 .5px var(--line); outline: none; }
 .history-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 8px 4px 16px; }
 .history > p { margin: 0 16px 10px; line-height: 1.5; }
 .history-list { flex: 0 1 auto; min-height: 0; overflow: auto; padding: 0 8px 10px; }

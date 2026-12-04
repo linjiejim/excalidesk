@@ -416,7 +416,8 @@ function RenameInput({ path, initial }: { path: string; initial: string }) {
       onDoubleClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         e.stopPropagation();
-        if (e.key === "Enter") commit();
+        // 输入法选字的回车不算提交
+        if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) commit();
         if (e.key === "Escape") { done.current = true; setState({ renaming: null, tabRenaming: null }); }
       }}
       onBlur={commit}
@@ -431,7 +432,8 @@ function TabBar() {
   const tabs = useShell((s) => s.tabs);
   const active = useShell((s) => s.active);
   const sidebar = useShell((s) => s.sidebar);
-  const renaming = useShell((s) => s.tabRenaming);
+  // 侧边栏在改名时标签不出输入框：同一时间只有一个
+  const renaming = useShell((s) => (s.renaming ? null : s.tabRenaming));
   // 双击改名：和侧边栏各用一个状态，不会两边同时出输入框；文件已经不在的不能改
   const rename = (tab: Tab) => !tab.missing && setState({ tabRenaming: tab.path, renaming: null });
   return (
@@ -449,7 +451,11 @@ function TabBar() {
             key={tab.path}
             className={`tab ${tab.path === active ? "on" : ""} ${tab.missing ? "missing" : ""}`}
             onClick={() => renaming !== tab.path && activate(tab.path)}
-            onDoubleClick={(e) => { e.stopPropagation(); rename(tab); }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              // 双击关闭按钮是在关标签，不是改名
+              if (!(e.target as HTMLElement).closest("button")) rename(tab);
+            }}
             onAuxClick={(e) => e.button === 1 && closeTab(tab.path)}
             onContextMenu={(e) => {
               e.preventDefault();

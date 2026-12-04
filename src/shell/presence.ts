@@ -1,4 +1,5 @@
-// 「Agent 在用」：标签栏和侧边栏上的小点。和底部 Agent 栏同一个判断：连着的 Agent 碰过这张图（files 里有它）。
+// 「Agent 在用」：标签栏和侧边栏上的小点。连着的 Agent 碰过这张图（files 里有它，和底部 Agent 栏同一个判断），
+// 或者正在操作它（path 在工具调用一开始就设好）。
 import type { AgentView } from "./store";
 
 export type PresenceState = "working" | "waiting" | "idle";
@@ -18,7 +19,8 @@ export const isReading = (tool: string | null) => !!tool && /^(read|render|list|
 
 /** 没有 Agent 在用就是 null；几个 Agent 同时在用，取最忙的那个：working > waiting > idle */
 export function presenceOf(agents: readonly AgentView[], path: string): Presence | null {
-  const here = agents.filter((a) => a.files.includes(path)).map((a) => {
+  // 碰过的图，加上正在操作、还没碰过的那张（第一次往里画的时候也有点）
+  const here = agents.filter((a) => a.files.includes(path) || (a.status === "working" && a.path === path)).map((a) => {
     const state = stateFor(a, path);
     return { name: a.name, state, reading: state === "working" && isReading(a.tool) };
   });

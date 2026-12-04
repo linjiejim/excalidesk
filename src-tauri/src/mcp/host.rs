@@ -47,7 +47,7 @@ pub struct AgentView {
     /// idle | working | waiting
     pub status: String,
     pub tool: Option<String>,
-    /// 最近一次操作的图
+    /// 正在（或最近一次）操作的图：工具一开始就设好，界面上「正在操作」的小点靠它；list_drawings 时清空
     pub path: Option<String>,
     /// 这次连接里碰过的图
     pub files: Vec<String>,
@@ -325,6 +325,14 @@ impl Host {
         self.emit_agents();
     }
 
+    /// 这次调用要操作哪张图：只改 `path`，不算「碰过」（files、「发回」记录在操作完成后由 touch 记）
+    fn target(&self, id: u64, path: Option<&Path>) {
+        if let Some(a) = self.agents.lock().unwrap().get_mut(&id) {
+            a.view.path = path.map(|p| p.display().to_string());
+        }
+        self.emit_agents();
+    }
+
     fn touch(&self, id: u64, path: &Path) {
         let p = path.display().to_string();
         if let Some(a) = self.agents.lock().unwrap().get_mut(&id) {
@@ -558,42 +566,52 @@ impl Host {
         self.set_status(agent, if tool == "wait_for_feedback" { "waiting" } else { "working" }, Some(tool));
         let _busy = Busy { host: self, agent };
         match tool {
-            "list_drawings" => self.list(parse(args)?).await,
+            "list_drawings" => {
+                self.target(agent, None);
+                self.list(parse(args)?).await
+            }
             "open_drawing" => self.open(agent, parse(args)?).await,
             "read_drawing" => self.read(agent, parse(args)?).await,
             "render_drawing" => {
                 let a: RenderArgs = parse(args)?;
                 let path = self.resolve(&a.path)?;
+                self.target(agent, Some(&path));
                 self.render(&path, a).await
             }
             "draw" => {
                 let a: DrawArgs = parse(args)?;
                 let path = self.resolve(&a.path)?;
+                self.target(agent, Some(&path));
                 self.write(agent, "draw", &path, serde_json::to_value(a).unwrap_or_default()).await
             }
             "draw_mermaid" => {
                 let a: MermaidArgs = parse(args)?;
                 let path = self.resolve(&a.path)?;
+                self.target(agent, Some(&path));
                 self.write(agent, "mermaid", &path, serde_json::to_value(a).unwrap_or_default()).await
             }
             "update_elements" => {
                 let a: UpdateArgs = parse(args)?;
                 let path = self.resolve(&a.path)?;
+                self.target(agent, Some(&path));
                 self.write(agent, "update", &path, serde_json::to_value(a).unwrap_or_default()).await
             }
             "delete_elements" => {
                 let a: DeleteArgs = parse(args)?;
                 let path = self.resolve(&a.path)?;
+                self.target(agent, Some(&path));
                 self.write(agent, "delete", &path, serde_json::to_value(a).unwrap_or_default()).await
             }
             "resolve_comments" => {
                 let a: ResolveArgs = parse(args)?;
                 let path = self.resolve(&a.path)?;
+                self.target(agent, Some(&path));
                 self.write(agent, "resolve", &path, serde_json::to_value(a).unwrap_or_default()).await
             }
             "get_feedback" => {
                 let a: FeedbackArgs = parse(args)?;
                 let path = self.resolve(&a.path)?;
+                self.target(agent, Some(&path));
                 self.feedback(agent, &path, a.render.unwrap_or(false)).await
             }
             "wait_for_feedback" => self.wait(agent, parse(args)?).await,
@@ -675,6 +693,7 @@ impl Host {
             (None, Some(p)) => (self.resolve(&p)?, false),
             (None, None) => return Err("Pass `path` to open a drawing, or `create` to make a new one.".into()),
         };
+        self.target(agent, Some(&path));
         self.front("open", json!({ "path": path, "focus": a.focus.unwrap_or(false) }), Duration::from_secs(90)).await?;
         let scene = self.scene(&path).await?;
         if created {
@@ -693,6 +712,7 @@ impl Host {
 
     async fn read(&self, agent: u64, a: ReadArgs) -> Result<Vec<Value>, String> {
         let path = self.resolve(&a.path)?;
+        self.target(agent, Some(&path));
         let full = self.scene(&path).await?;
         let mut scene = full.clone();
         if let Some(f) = &a.frame {

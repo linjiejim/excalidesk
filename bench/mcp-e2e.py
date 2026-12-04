@@ -336,9 +336,13 @@ try:
     # 用户把 Agent 正在等的图改名（前端替用户改成 renamed，再在新名字上点「发回」）：host 跟着换路径，在等的 Agent 照样收到
     _, t, _ = a.call("open_drawing", {"create": "rename-me"})
     rp = Path(js(t)["path"])
+    a.call("draw", {"path": str(rp), "elements": [{"type": "rectangle", "id": "box", "x": 0, "y": 0, "width": 120, "height": 60}]})
     err, t, _ = a.call("wait_for_feedback", {"path": str(rp), "timeout_seconds": 30, "render": False}, timeout=60)
     newp = rp.with_name("renamed.excalidraw")
-    step("改名后在新名字上发回，在等的 Agent 收到", not err and "No feedback yet" not in t[0] and newp.exists() and not rp.exists(), t[0][:200])
+    fb = js(t) if not err and t[0].lstrip().startswith("{") else {}
+    step("改名后在新名字上发回，在等的 Agent 收到", fb.get("path") == str(newp) and fb.get("sent") is True and newp.exists() and not rp.exists(), t[0][:200])
+    # 基线跟着搬了：有差异可比（没搬会是 null + "No earlier snapshot"），Agent 自己画的框不算用户改动
+    step("改名后基线还在，Agent 自己画的不算改动", fb.get("changes") is not None and not any(fb["changes"].values()), fb.get("changes"))
     step("改名后 Agent 用新路径照常读", not a.call("read_drawing", {"path": str(newp)})[0], str(newp))
     b.close()
     a.close()

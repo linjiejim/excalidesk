@@ -20,6 +20,7 @@ import { checkForUpdates, scheduleUpdateChecks } from "./updater";
 import { isPresenting, paintMask, togglePresentation } from "./present";
 import { addNotes, newSlide } from "./slides";
 import { exportPdf } from "./pdf";
+import { isReading, presenceKey, presenceOf, type PresenceState } from "./presence";
 
 const SELFTEST = new URLSearchParams(location.search).get("selftest") === "1";
 
@@ -386,7 +387,7 @@ function FileRow({ path, name, depth, dataless, recentOnly = false }: { path: st
       onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); fileMenu(path, recentOnly); }}
       title={prettyPath(path)}
     >
-      <span className="row-icon">{Icon.file}</span>
+      <span className="row-icon file-icon">{Icon.file}<PresenceDot path={path} /></span>
       {renaming ? <RenameInput path={path} initial={name} /> : <span className="grow ellipsis">{name}</span>}
       {tab && tab.save !== "saved" && !renaming && <span className="dot" />}
       {dataless && <span className="muted row-icon" title={t("side.cloudOnly")}>{Icon.cloud}</span>}
@@ -416,7 +417,7 @@ function RenameInput({ path, initial }: { path: string; initial: string }) {
       onKeyDown={(e) => {
         e.stopPropagation();
         if (e.key === "Enter") commit();
-        if (e.key === "Escape") { done.current = true; setState({ renaming: null }); }
+        if (e.key === "Escape") { done.current = true; setState({ renaming: null, tabRenaming: null }); }
       }}
       onBlur={commit}
     />
@@ -430,6 +431,9 @@ function TabBar() {
   const tabs = useShell((s) => s.tabs);
   const active = useShell((s) => s.active);
   const sidebar = useShell((s) => s.sidebar);
+  const renaming = useShell((s) => s.tabRenaming);
+  // 双击改名：和侧边栏各用一个状态，不会两边同时出输入框；文件已经不在的不能改
+  const rename = (tab: Tab) => !tab.missing && setState({ tabRenaming: tab.path, renaming: null });
   return (
     <div className="tabbar">
       {/* 拖动区域只包标签，不包右侧弹出层，否则选命令文字会拖动窗口 */}
@@ -444,7 +448,8 @@ function TabBar() {
           <div
             key={tab.path}
             className={`tab ${tab.path === active ? "on" : ""} ${tab.missing ? "missing" : ""}`}
-            onClick={() => activate(tab.path)}
+            onClick={() => renaming !== tab.path && activate(tab.path)}
+            onDoubleClick={(e) => { e.stopPropagation(); rename(tab); }}
             onAuxClick={(e) => e.button === 1 && closeTab(tab.path)}
             onContextMenu={(e) => {
               e.preventDefault();
@@ -452,6 +457,7 @@ function TabBar() {
                 { text: t("menu.close"), action: () => closeTab(tab.path) },
                 { text: t("menu.closeOthers"), action: () => closeOthers(tab.path), enabled: tabs.length > 1 },
                 "-",
+                { text: t("menu.rename"), action: () => rename(tab), enabled: !tab.missing },
                 { text: t("menu.history"), action: async () => { await activate(tab.path); toggleHistory(true); } },
                 { text: t("menu.reveal"), action: () => ipc.reveal(tab.path), enabled: !tab.missing },
                 { text: t("menu.copyPath"), action: () => copyPath(tab.path) },
@@ -459,7 +465,8 @@ function TabBar() {
             }}
             title={prettyPath(tab.path)}
           >
-            <span className="ellipsis">{tab.title}</span>
+            <PresenceDot path={tab.path} />
+            {renaming === tab.path ? <RenameInput path={tab.path} initial={tab.title} /> : <span className="ellipsis">{tab.title}</span>}
             <span className="tab-end">
               {tab.agentDot && <span className="agent-dot" title={t("agent.badge")} />}
               {tab.save === "error" ? <span className="err-dot" /> : tab.save !== "saved" ? <span className="dot" /> : null}
@@ -472,6 +479,18 @@ function TabBar() {
       <AgentConnect />
     </div>
   );
+}
+
+const PRESENCE_LABEL: Record<PresenceState, Key> = { working: "agent.working", waiting: "agent.waiting", idle: "agent.idle" };
+
+/** 有 Agent 在用这张图：标签标题前 / 侧边栏文件图标上的小点。颜色和底部 Agent 栏的状态点一样（见 presence.ts） */
+function PresenceDot({ path }: { path: string }) {
+  const t = useT();
+  const key = useShell((s) => presenceKey(s.agents, path));
+  if (!key) return null;
+  const p = presenceOf(getState().agents, path)!;
+  const title = p.agents.map((a) => `${a.name} · ${t(a.reading ? "agent.reading" : PRESENCE_LABEL[a.state])}`).join("\n");
+  return <i className={`presence ${p.state}`} title={title} aria-label={title} role="img" />;
 }
 
 /** 路径在斜杠处折行，不在单词中间断开。<wbr> 不会进剪贴板。 */
@@ -760,7 +779,7 @@ function PresentOverlay() {
 
 function agentStatus(a: AgentView) {
   if (a.status === "waiting") return t("agent.waiting");
-  if (a.status === "working") return a.tool && /^(read|render|list|get_)/.test(a.tool) ? t("agent.reading") : t("agent.working");
+  if (a.status === "working") return isReading(a.tool) ? t("agent.reading") : t("agent.working");
   return t("agent.idle");
 }
 
@@ -881,21 +900,44 @@ function when(ts: number) {
 
 const REASONS = new Set(["auto", "before_external", "before_conflict", "before_restore"]);
 
+/** 叠在画布右侧的浮层：不占宽度，开关时画布不重新排版。开着也能操作画布；×、⌥⌘Y、浮层里按 Esc 关 */
 function HistoryPanel() {
   const t = useT();
   const open = useShell((s) => s.history);
   const active = useShell((s) => s.active);
   const [list, setList] = useState<HistoryEntry[] | null>(null);
+  const ref = useRef<HTMLElement>(null);
   useEffect(() => {
     if (open && active) {
       setList(null);
       ipc.historyList(active).then(setList);
     }
   }, [open, active]);
+  // 打开时焦点放进来，Esc 直接能关；关掉时焦点跟着浮层没了（落到 body）就还给画布，画布的快捷键才响
+  useEffect(() => {
+    if (!open) return;
+    ref.current?.focus({ preventScroll: true });
+    return () => {
+      const el = document.activeElement;
+      if (!el || el === document.body) focusCanvas();
+    };
+  }, [open, active]);
   if (!open || !active) return null;
   const reason = (r: string) => (REASONS.has(r) ? t(`reason.${r}` as Key) : r);
   return (
-    <aside className="history">
+    <aside
+      className="history"
+      ref={ref}
+      tabIndex={-1}
+      role="dialog"
+      aria-label={t("history.title")}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault();
+        e.stopPropagation();
+        toggleHistory(false);
+      }}
+    >
       <div className="history-head">
         <b>{t("history.title")}</b>
         <button className="icon" onClick={() => toggleHistory(false)} title={t("app.close")}>{Icon.close}</button>

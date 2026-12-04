@@ -1,7 +1,7 @@
 // 端到端自测（--selftest）：在临时工作区里把主路径和边界情况都走一遍，结果写到结果目录后退出。
 // 移到废纸篓和 iCloud 冲突不在这里测：前者会动到真实的废纸篓，后者需要两台设备。
 import { CaptureUpdateAction, convertToExcalidrawElements, restoreElements } from "@excalidraw/excalidraw";
-import { activate, addRoot, closeTab, duplicatePath, exportActive, moveRoot, newDoc, newFolder, openPath, removeRoot, renamePath, sessions } from "./actions";
+import { activate, addRoot, closeTab, duplicatePath, exportActive, moveRoot, newDoc, newFolder, openPath, removeRoot, renamePath, sessions, toggleHistory } from "./actions";
 import { t } from "./i18n";
 import { sortTree } from "./Shell";
 import { ipc } from "./ipc";
@@ -66,7 +66,7 @@ export async function runSelftest() {
   const dir = await ipc.realPath(await ipc.selftestDir());
   const big = `${dir}/大图.excalidraw`;
   let small = `${dir}/子文件夹/小图.excalidraw`;
-  const skewed = `${dir}/文字尺寸不准.excalidraw`;
+  let skewed = `${dir}/文字尺寸不准.excalidraw`;
   const write = (p: string, scene: unknown) => ipc.writeBytes(p, new TextEncoder().encode(JSON.stringify(scene)));
 
   await step("准备工作区并扫描文件树", async () => {
@@ -999,6 +999,78 @@ export async function runSelftest() {
     await sleep(100);
     if (grew.saves || grew.version) throw new Error(`一直在存 ${JSON.stringify(grew)}`);
     return "ok";
+  });
+
+  // ── Agent 在用的小点、双击标签改名、历史浮层（docs/specs/20261205-agent-presence.md）──
+  // 自测模式不开 MCP socket，Agent 列表直接塞假的；标签按 state.tabs 的顺序找，侧边栏按文件名找
+  const tabEl = (p: string) => document.querySelectorAll<HTMLElement>(".tab")[getState().tabs.findIndex((x) => x.path === p)];
+  const rowEl = (p: string) => [...document.querySelectorAll<HTMLElement>(".sidebar .row.file")].find((el) => el.textContent === tabOf(p)?.title);
+  const dotOf = (el?: Element | null) => el?.querySelector(".presence")?.className.replace("presence ", "") ?? null;
+
+  await step("Agent 在用的小点：标签标题前、侧边栏文件图标上，工作中 / 等反馈 / 连着，断开就没了", async () => {
+    setState({ sidebar: true, focus: false });
+    for (const p of [small, big, skewed]) if (!tabOf(p)) await openPath(p);
+    const at = Date.now();
+    const agent = (id: number, name: string, status: "idle" | "working" | "waiting", path: string | null, files: string[]) =>
+      ({ id, name, status, tool: status === "working" ? "draw" : status === "waiting" ? "wait_for_feedback" : null, path, files, since: at, last: at });
+    // Codex 碰过两张图、正在画大图：大图紫色，另一张绿色；Claude Code 在等小图的反馈：橙色
+    setState({ agents: [agent(91, "Claude Code", "waiting", small, [small]), agent(92, "Codex", "working", big, [skewed, big])] });
+    await waitFor(() => dotOf(tabEl(big)) === "working", 2000);
+    const got = { small: dotOf(tabEl(small)), big: dotOf(tabEl(big)), skewed: dotOf(tabEl(skewed)), sideBig: dotOf(rowEl(big)), sideSkewed: dotOf(rowEl(skewed)) };
+    const want = { small: "waiting", big: "working", skewed: "idle", sideBig: "working", sideSkewed: "idle" };
+    if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`小点 ${JSON.stringify(got)}`);
+    const title = tabEl(big)?.querySelector(".presence")?.getAttribute("title") ?? "";
+    if (!title.startsWith("Codex · ")) throw new Error(`悬停文字 ${title}`);
+    // 正在画一张还没碰过的图：那张也有点
+    setState({ agents: [agent(92, "Codex", "working", small, [skewed, big])] });
+    await waitFor(() => dotOf(tabEl(small)) === "working", 2000);
+    setState({ agents: [] });
+    await waitFor(() => !document.querySelector(".tab .presence, .sidebar .presence"), 2000);
+    return { ...got, title };
+  });
+
+  await step("双击标签改名：Esc 不改，回车改名（侧边栏不出输入框）；双击关闭按钮不改名", async () => {
+    await activate(skewed);
+    const dbl = (el?: Element | null) => el?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    const key = (el: Element, k: string) => el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
+    dbl(tabEl(skewed));
+    let input = (await waitFor(() => tabEl(skewed)?.querySelector<HTMLInputElement>("input.rename"), 2000))!;
+    if (input.value !== tabOf(skewed)!.title) throw new Error(`输入框里是 ${input.value}`);
+    if (document.querySelector(".sidebar input.rename")) throw new Error("侧边栏也出了输入框");
+    input.value = "不该改";
+    key(input, "Escape");
+    await waitFor(() => !document.querySelector(".tab input.rename"), 2000);
+    if (!tabOf(skewed) || !(await exists(skewed))) throw new Error("Esc 也改名了");
+    dbl(tabEl(skewed)?.querySelector("button.close"));
+    await sleep(100);
+    if (document.querySelector(".tab input.rename")) throw new Error("双击关闭按钮出了输入框");
+    dbl(tabEl(skewed));
+    input = (await waitFor(() => tabEl(skewed)?.querySelector<HTMLInputElement>("input.rename"), 2000))!;
+    input.value = "标签里改的名";
+    key(input, "Enter");
+    const renamed = `${dir}/标签里改的名.excalidraw`;
+    await waitFor(() => tabOf(renamed) && getState().active === renamed, 3000);
+    if (await exists(skewed)) throw new Error("旧文件还在");
+    if (!(await exists(renamed))) throw new Error("新文件不在");
+    await waitFor(() => treeText(dir).includes("标签里改的名"), 3000);
+    skewed = renamed;
+    return renamed.split("/").pop();
+  });
+
+  await step("历史版本是浮层：打开时画布宽度不变，浮层里按 Esc 关上", async () => {
+    await activate(small);
+    await waitFor(() => ready(small));
+    const width = () => document.querySelector(".editor")!.getBoundingClientRect().width;
+    const w0 = width();
+    toggleHistory(true);
+    const panel = (await waitFor(() => document.querySelector<HTMLElement>(".history"), 2000))!;
+    await sleep(100);
+    const w1 = width();
+    if (w1 !== w0) throw new Error(`画布从 ${w0} 变成 ${w1}`);
+    if (getComputedStyle(panel).position !== "absolute") throw new Error(`position ${getComputedStyle(panel).position}`);
+    panel.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await waitFor(() => !document.querySelector(".history") && !getState().history, 2000);
+    return { width: w0 };
   });
 
   await step("保存出的文件是合法的 .excalidraw", async () => {

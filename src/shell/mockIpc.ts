@@ -48,6 +48,15 @@ const decode = (b: Uint8Array) => new TextDecoder().decode(b);
 const ok = <T>(v: T) => Promise.resolve(v);
 /** 浏览器预览里记住开关，和设置、标签栏弹出层共用。?mcp=0 从关掉开始。 */
 let mcpEnabled = new URLSearchParams(location.search).get("mcp") !== "0";
+// 假装连着的 Agent：Claude Code 在首页改版上等反馈；?agents=2 再加一个正在改架构图的 Codex；?agents=0 一个都没有
+const agentsParam = new URLSearchParams(location.search).get("agents");
+const now = Date.now();
+const agents = agentsParam === "0" ? [] : [
+  { id: 1, name: "Claude Code", status: "waiting" as const, tool: "wait_for_feedback", path: seed[0], files: [seed[0]], since: now, last: now },
+  ...(agentsParam === "2" ? [{ id: 2, name: "Codex", status: "working" as const, tool: "draw", path: LARGE, files: [LARGE, seed[1]], since: now, last: now }] : []),
+];
+/** 改名后路径跟着换，和 Rust 的 Host::renamed 一样 */
+const moved = (p: string, from: string, to: string) => (p === from ? to : p.startsWith(from + "/") ? to + p.slice(from.length) : p);
 
 export const mockIpc = {
   state: () => ok(state),
@@ -81,7 +90,18 @@ export const mockIpc = {
   conflictsList: () => ok([]),
   conflictRead: () => ok(empty),
   conflictsResolve: () => ok(undefined),
-  rename: (from: string, name: string) => ok(`${from.slice(0, from.lastIndexOf("/"))}/${name}`),
+  rename: (from: string, name: string) => {
+    const to = `${from.slice(0, from.lastIndexOf("/"))}/${name}${from.endsWith(".excalidraw") && !name.endsWith(".excalidraw") ? ".excalidraw" : ""}`;
+    for (const p of [...files.keys()]) {
+      const n = moved(p, from, to);
+      if (n !== p) { files.set(n, files.get(p)!); files.delete(p); }
+    }
+    for (const a of agents) {
+      a.files = a.files.map((f) => moved(f, from, to));
+      a.path = a.path && moved(a.path, from, to);
+    }
+    return ok(to);
+  },
   duplicate: (p: string) => ok(p),
   trash: () => ok(""),
   mkdir: (parent: string) => ok(`${parent}/新建文件夹`),
@@ -93,8 +113,7 @@ export const mockIpc = {
   debugSize: () => ok(0),
   externalEdit: () => ok(undefined),
   benchResult: () => ok(""),
-  // 浏览器预览：假装有一个 Claude Code 在等反馈（?agents=0 关掉）。?mcp=0 从关掉接入开始。
-  mcpReady: () => ok(new URLSearchParams(location.search).get("agents") === "0" ? [] : [{ id: 1, name: "Claude Code", status: "waiting" as const, tool: "wait_for_feedback", path: null, files: seed, since: Date.now(), last: Date.now() }]),
+  mcpReady: () => ok(agents.map((a) => ({ ...a, files: [...a.files] }))),
   mcpReply: () => ok(undefined),
   mcpSend: () => ok({ woke: ["Claude Code"], pushed: [] as string[] }),
   mcpInfo: () => ok({ exe: "/Applications/Excalidesk.app/Contents/MacOS/excalidesk", socket: "", enabled: mcpEnabled }),

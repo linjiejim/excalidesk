@@ -73,6 +73,8 @@ export type ShellState = {
   prompt?: Prompt;
   /** 侧边栏里正在行内重命名的路径 */
   renaming: string | null;
+  /** 标签栏里正在双击改名的标签（和侧边栏分开，不会两边同时出输入框） */
+  tabRenaming: string | null;
   history: boolean;
   fullscreen: boolean;
   sidebarWidth: number;
@@ -90,7 +92,7 @@ export type ShellState = {
 let state: ShellState = {
   roots: [], trees: {}, recent: [], viewports: {}, tabs: [], active: null,
   sidebar: localStorage.getItem("sidebar") !== "0", focus: false, sync: {},
-  renaming: null, history: false, fullscreen: false,
+  renaming: null, tabRenaming: null, history: false, fullscreen: false,
   sidebarWidth: Number(localStorage.getItem("sidebarWidth")) || 240,
   settings: loadSettings(),
   lang: effectiveLang(loadSettings()),

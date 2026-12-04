@@ -133,7 +133,7 @@ export async function closeTab(path: string | null) {
     const i = st.tabs.findIndex((t) => t.path === path);
     const tabs = st.tabs.filter((t) => t.path !== path);
     const active = st.active === path ? (tabs[Math.min(i, tabs.length - 1)]?.path ?? null) : st.active;
-    return { tabs, active, history: st.active === path ? false : st.history };
+    return { tabs, active, history: st.active === path ? false : st.history, tabRenaming: st.tabRenaming === path ? null : st.tabRenaming };
   });
   rewatch();
 }
@@ -179,7 +179,7 @@ export async function newFolder(parent: string) {
 
 /** 重命名文件或文件夹：打开中的标签、视口、最近打开、历史版本都跟着改 */
 export async function renamePath(from: string, name: string) {
-  setState({ renaming: null });
+  setState({ renaming: null, tabRenaming: null });
   const current = from.split("/").pop()!.replace(/\.excalidraw$/, "");
   if (!name.trim() || name.trim() === current) return;
   let to: string;
@@ -215,6 +215,8 @@ export async function renamePath(from: string, name: string) {
   });
   await refreshRootOf(to);
   await rewatch();
+  // App 里 host 改完路径会广播 mcp-agents；浏览器预览没有事件，重新取一次
+  if (!inTauri) setState({ agents: await ipc.mcpReady() });
 }
 
 export async function duplicatePath(path: string) {

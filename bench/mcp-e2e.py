@@ -332,6 +332,14 @@ try:
     step("两个 Agent 并行各画各的图，都已存盘", out.get("A") == [False] * 3 and out.get("B") == [False] * 3 and na == 3 and nb == 3, {"A": na, "B": nb})
     authors = {e.get("customData", {}).get("excalidesk", {}).get("by") for e in json.loads(Path(pb).read_text())["elements"]}
     step("作者标记区分两个 Agent", "Codex" in authors, authors)
+
+    # 用户把 Agent 正在等的图改名（前端替用户改成 renamed，再在新名字上点「发回」）：host 跟着换路径，在等的 Agent 照样收到
+    _, t, _ = a.call("open_drawing", {"create": "rename-me"})
+    rp = Path(js(t)["path"])
+    err, t, _ = a.call("wait_for_feedback", {"path": str(rp), "timeout_seconds": 30, "render": False}, timeout=60)
+    newp = rp.with_name("renamed.excalidraw")
+    step("改名后在新名字上发回，在等的 Agent 收到", not err and "No feedback yet" not in t[0] and newp.exists() and not rp.exists(), t[0][:200])
+    step("改名后 Agent 用新路径照常读", not a.call("read_drawing", {"path": str(newp)})[0], str(newp))
     b.close()
     a.close()
 finally:

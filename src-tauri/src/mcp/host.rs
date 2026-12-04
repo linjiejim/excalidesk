@@ -130,6 +130,12 @@ fn unstringify(args: &mut Value) {
     }
 }
 
+/// `p` 是改名的 `from`（或在它下面）：换成 `to` 下面对应的路径。按路径段比，`/a/sub2` 不算在 `/a/sub` 下面
+fn moved(p: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = p.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) })
+}
+
 /// 还不存在的文件夹的真实路径：最近一层存在的祖先 canonicalize，再接上还没建的那几段（不许 `..`）
 fn real_new_dir(dir: &Path) -> Result<PathBuf, String> {
     let mut base = dir.to_path_buf();
@@ -336,6 +342,72 @@ impl Host {
 
     fn key(&self, agent: u64, p: &Path) -> (String, PathBuf) {
         (self.agent_name(agent), p.to_path_buf())
+    }
+
+    /// 用户改了文件或文件夹的名字：Agent 碰过的图、基线（连同落盘的文件）、「发回」记录、在等的 wait_for_feedback
+    /// 都换成新路径，界面上「Agent 在用」的小点跟着走，在新名字上点「发回」照样唤醒在等的 Agent。
+    pub fn renamed(&self, from: &Path, to: &Path) {
+        // 这里记的都是 canonicalize 过的路径；from 已经不在了，按它的父文件夹（和 to 是同一个）规范化
+        let real = |p: &Path| match (p.parent().and_then(|d| std::fs::canonicalize(d).ok()), p.file_name()) {
+            (Some(d), Some(n)) => d.join(n),
+            _ => p.to_path_buf(),
+        };
+        let (from, to) = (real(from), real(to));
+        let mv = |p: &Path| moved(p, &from, &to);
+        // 要搬的基线：内存里的，加上连着的 Agent 碰过的图（基线可能只在磁盘上）
+        let mut keys: HashSet<(String, PathBuf)> = self.baselines.lock().unwrap().keys().filter(|(_, p)| mv(p).is_some()).cloned().collect();
+        {
+            let mut agents = self.agents.lock().unwrap();
+            for a in agents.values_mut() {
+                for f in a.view.files.iter_mut() {
+                    if let Some(n) = mv(Path::new(f)) {
+                        keys.insert((a.view.name.clone(), PathBuf::from(&*f)));
+                        *f = n.display().to_string();
+                    }
+                }
+                if let Some(n) = a.view.path.as_deref().and_then(|p| mv(Path::new(p))) {
+                    a.view.path = Some(n.display().to_string());
+                }
+            }
+        }
+        for k in keys {
+            let nk = (k.0.clone(), mv(&k.1).unwrap_or_else(|| k.1.clone()));
+            let (old_f, new_f) = (self.base_file(&k), self.base_file(&nk));
+            if old_f.exists() {
+                if let Some(d) = new_f.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                let _ = std::fs::rename(&old_f, &new_f);
+            }
+            let mut b = self.baselines.lock().unwrap();
+            if let Some(v) = b.remove(&k) {
+                b.insert(nk, v);
+            }
+        }
+        {
+            let mut sent = self.sent.lock().unwrap();
+            let old: Vec<PathBuf> = sent.keys().filter(|p| mv(p).is_some()).cloned().collect();
+            for p in old {
+                if let (Some(t), Some(n)) = (sent.remove(&p), mv(&p)) {
+                    sent.insert(n, t);
+                }
+            }
+        }
+        {
+            let mut seen = self.sent_seen.lock().unwrap();
+            let old: Vec<(String, PathBuf)> = seen.keys().filter(|(_, p)| mv(p).is_some()).cloned().collect();
+            for k in old {
+                if let (Some(t), Some(n)) = (seen.remove(&k), mv(&k.1)) {
+                    seen.insert((k.0, n), t);
+                }
+            }
+        }
+        for w in self.waiters.lock().unwrap().iter_mut() {
+            if let Some(n) = w.path.as_deref().and_then(|p| mv(p)) {
+                w.path = Some(n);
+            }
+        }
+        self.emit_agents();
     }
 
     pub fn set_enabled(&self, on: bool) {
@@ -870,5 +942,18 @@ mod tests {
         // 不存在的目录里的 `..` 解析不了
         assert!(real_new_dir(&t.join("nope/../../x")).is_err());
         std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn renamed_paths_follow_files_and_folders() {
+        let p = |s: &str| PathBuf::from(s);
+        // 文件改名
+        assert_eq!(moved(&p("/w/a.excalidraw"), &p("/w/a.excalidraw"), &p("/w/b.excalidraw")), Some(p("/w/b.excalidraw")));
+        // 文件夹改名：下面的图一起换
+        assert_eq!(moved(&p("/w/sub/x/y.excalidraw"), &p("/w/sub"), &p("/w/sub2")), Some(p("/w/sub2/x/y.excalidraw")));
+        // 同名前缀的兄弟不算
+        assert_eq!(moved(&p("/w/sub2/y.excalidraw"), &p("/w/sub"), &p("/w/sub3")), None);
+        assert_eq!(moved(&p("/w/a.excalidraw.bak"), &p("/w/a.excalidraw"), &p("/w/b.excalidraw")), None);
+        assert_eq!(moved(&p("/w/other.excalidraw"), &p("/w/a.excalidraw"), &p("/w/b.excalidraw")), None);
     }
 }

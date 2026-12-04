@@ -2,7 +2,7 @@
 // 需要 Excalidraw 本身的事都在这里：简化元素 → 真实元素、Mermaid、渲染 PNG、放进画布（可撤销、正常保存）。
 // 同一张图的写操作排队执行；不同的图互不等待，所以多个 Agent 可以同时改各自的图，图不必在当前标签。
 import { CaptureUpdateAction, convertToExcalidrawElements, exportToBlob, restoreElements } from "@excalidraw/excalidraw";
-import { activate, openPath, sessions } from "./actions";
+import { activate, openPath, renamePath, sessions } from "./actions";
 import {
   bump, boundTextOf, boxOf, commentOf, ext, isComment, isCommentLike, isOpenComment, layoutLabel, noteIdOf, pinPoint, randomId, relayoutText, REPLY_SEP, route, stamp, unionBox,
   type Box, type El,
@@ -32,7 +32,10 @@ export async function initAgents() {
   await listen<Call>("mcp-call", (e) => void handle(e.payload));
   await listen<AgentView[]>("mcp-agents", (e) => {
     setState({ agents: e.payload });
-    if (MCP_SELFTEST) void playUser(e.payload);
+    if (MCP_SELFTEST) {
+      void playUser(e.payload);
+      void playRename(e.payload);
+    }
   });
   await listen<{ path: string; agent: string }>("mcp-feedback-read", (e) => toast(t("agent.read", { agent: e.payload.agent })));
   setState({ agents: await ipc.mcpReady() });
@@ -672,6 +675,20 @@ async function playUser(agents: AgentView[]) {
   commitComment("make the button green");
   await new Promise((r) => setTimeout(r, 300));
   await sendToAgent(path);
+}
+
+/** 第二幕：Agent 在等 rename-me 时，用户把它改名成 renamed，再在新名字上点「发回」。
+ *  host 跟着改了路径，在等的 Agent 才会被唤醒，小点也才跟得上（只演一次） */
+let renamedOnce = false;
+async function playRename(agents: AgentView[]) {
+  const a = agents.find((x) => x.status === "waiting" && x.files[0]?.endsWith("/rename-me.excalidraw"));
+  if (!a || renamedOnce) return;
+  renamedOnce = true;
+  const from = a.files[0];
+  const to = from.replace(/rename-me\.excalidraw$/, "renamed.excalidraw");
+  await renamePath(from, "renamed");
+  for (let i = 0; i < 50 && !getState().agents.some((x) => x.files.includes(to)); i++) await new Promise((r) => setTimeout(r, 100));
+  await sendToAgent(to);
 }
 
 // ── 用户这一侧：批注、发回 ─────────────────────────────

@@ -416,6 +416,10 @@ async fn path_rename(app: AppHandle, from: String, name: String) -> Result<Strin
             }
         }
         a.state::<StateFile>().update(|st| workspace::rename_paths(st, &from2, &to2));
+        // Agent 碰过的图、基线、在等的反馈跟着换路径
+        if let Some(host) = a.try_state::<std::sync::Arc<mcp::host::Host>>() {
+            host.renamed(&src, &dst);
+        }
         Ok(())
     })
     .await?;

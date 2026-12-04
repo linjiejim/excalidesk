@@ -416,8 +416,9 @@ function RenameInput({ path, initial }: { path: string; initial: string }) {
       onDoubleClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         e.stopPropagation();
-        // 输入法选字的回车不算提交
-        if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) commit();
+        // 输入法选字时的回车 / Esc 是给输入法的，不提交也不取消
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter") commit();
         if (e.key === "Escape") { done.current = true; setState({ renaming: null, tabRenaming: null }); }
       }}
       onBlur={commit}

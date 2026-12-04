@@ -321,6 +321,10 @@ impl Host {
             a.view.status = status.into();
             a.view.tool = tool.map(String::from);
             a.view.last = now_ms();
+            // 新的一次调用：先不指向任何图，等 target 填上这次的，免得上一张图先闪一下「正在操作」
+            if status != "idle" {
+                a.view.path = None;
+            }
         }
         self.emit_agents();
     }

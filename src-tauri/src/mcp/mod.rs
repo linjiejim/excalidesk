@@ -257,7 +257,7 @@ Elements use Excalidraw's skeleton format. Coordinates are relative to the origi
 - Layering: later elements are drawn on top. Add "order":"back" to an element to put it behind everything else in its frame (backgrounds, panels, swimlanes). Frames themselves have no fill.
 - Give elements short readable ids so you can update them later. Ids must not belong to a live element in this drawing (ids of deleted elements can be reused).
 Colors: stroke #1e1e1e #e03131 #2f9e44 #1971c2 #f08c00 #9c36b5; fill #ffc9c9 #b2f2bb #a5d8ff #ffec99 #eebefa #e9ecef.
-Returns the ids created. Call render_drawing to check the result."##;
+Returns `created` (the new elements, a new frame included) and `ids` (everything written, labels' generated ids too), plus `frame` and `bounds`. Call render_drawing to check the result."##;
 
 pub fn tools() -> Vec<ToolDef> {
     vec![

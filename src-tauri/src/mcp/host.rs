@@ -1,4 +1,5 @@
 //! App 里的 MCP 宿主：监听 Unix socket，一条连接 = 一个 Agent。
+//! 例外是命令行（cli.rs）：握手带 `session`，同一个 session 的多条连接挂到同一个 Agent 上，最后一条断开后保留 LINGER。
 //!
 //! - 工具调用并发执行，多个 Agent 各改各的图互不等待；同一张图的写入由前端按文件排队。
 //! - 读：先让前端把未保存的改动存下来，再从 DocStore（打开中）或磁盘读，压成精简场景。
@@ -58,7 +59,18 @@ pub struct AgentView {
 struct Agent {
     view: AgentView,
     tx: mpsc::UnboundedSender<Down>,
+    /// 握手过了（之前名字还是占位的「Agent」，不给界面看）
+    named: bool,
+    /// 命令行带来的 Agent 会话 id：同一个 session 的连接都算这个 Agent
+    session: Option<String>,
+    /// 连着的连接数（MCP 永远是 1；命令行在后台等反馈时再调别的工具就是 2）
+    conns: usize,
+    /// 最后一条连接断开的时间：命令行的 Agent 断开后还留 LINGER，期间再连上就清掉
+    gone: Option<u64>,
 }
+
+/// 命令行的 Agent 最后一次调用结束后还算「连着」多久：够用户看图、批注，下一次调用接着用同一个身份
+const LINGER: Duration = Duration::from_secs(10 * 60);
 
 struct Waiter {
     agent: u64,
@@ -167,14 +179,20 @@ fn display_name(client: &Value) -> String {
     }
 }
 
-/// 工具调用期间把 Agent 标成忙；调用结束（含被取消）恢复空闲
+/// 工具调用期间把 Agent 标成忙；调用结束（含被取消）恢复空闲。
+/// 同一个 Agent 别的连接上还在等反馈（命令行在后台 wait_for_feedback）就回到「在等」
 struct Busy<'a> {
     host: &'a Host,
     agent: u64,
 }
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        self.host.set_status(self.agent, "idle", None);
+        let waiting = self.host.waiters.lock().unwrap().iter().any(|w| w.agent == self.agent && !w.tx.is_closed());
+        if waiting {
+            self.host.set_status(self.agent, "waiting", Some("wait_for_feedback"));
+        } else {
+            self.host.set_status(self.agent, "idle", None);
+        }
     }
 }
 
@@ -242,16 +260,15 @@ impl Host {
                 }
             }
         });
-        let id = self.next_agent.fetch_add(1, Ordering::SeqCst);
+        let mut id = self.next_agent.fetch_add(1, Ordering::SeqCst);
         let now = now_ms();
         let view = AgentView { id, name: "Agent".into(), status: "idle".into(), tool: None, path: None, files: vec![], since: now, last: now };
-        self.agents.lock().unwrap().insert(id, Agent { view, tx: tx.clone() });
-        self.emit_agents();
+        self.agents.lock().unwrap().insert(id, Agent { view, tx: tx.clone(), named: false, session: None, conns: 1, gone: None });
         let mut tasks: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
         let mut lines = BufReader::new(read).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             match serde_json::from_str::<Up>(&line) {
-                Ok(Up::Hello { client }) => self.name_agent(id, &client),
+                Ok(Up::Hello { client, session }) => id = self.hello(id, &client, session, &tx),
                 Ok(Up::Call { id: call, tool, args }) => {
                     tasks.retain(|_, t| !t.is_finished());
                     let host = self.clone();
@@ -276,10 +293,74 @@ impl Host {
         for t in tasks.values() {
             t.abort();
         }
-        self.agents.lock().unwrap().remove(&id);
-        self.waiters.lock().unwrap().retain(|w| w.agent != id);
+        self.leave(id);
         writer.abort();
         self.emit_agents();
+    }
+
+    /// 握手：带 session 而且这个 session 已经有 Agent（命令行的又一次调用）就挂到它身上，返回它的 id；
+    /// 否则用这条连接自己的 id 起名
+    fn hello(&self, id: u64, client: &Value, session: Option<String>, tx: &mpsc::UnboundedSender<Down>) -> u64 {
+        if let Some(s) = session.filter(|s| !s.trim().is_empty()) {
+            let mut agents = self.agents.lock().unwrap();
+            let prev = agents.values_mut().find(|a| a.view.id != id && a.session.as_deref() == Some(s.as_str()));
+            if let Some(a) = prev {
+                a.conns += 1;
+                a.gone = None;
+                a.tx = tx.clone();
+                let to = a.view.id;
+                agents.remove(&id);
+                drop(agents);
+                self.emit_agents();
+                return to;
+            }
+            if let Some(a) = agents.get_mut(&id) {
+                a.session = Some(s);
+            }
+        }
+        self.name_agent(id, client);
+        id
+    }
+
+    /// 一条连接断开：它手上的调用已经取消。Agent 没别的连接了：MCP 的移除；命令行的留 LINGER 再移除（期间再连上就接着用）
+    fn leave(self: &Arc<Self>, id: u64) {
+        let linger = {
+            let mut agents = self.agents.lock().unwrap();
+            let Some(a) = agents.get_mut(&id) else { return };
+            a.conns = a.conns.saturating_sub(1);
+            if a.conns > 0 {
+                None
+            } else if a.session.is_some() {
+                let t = now_ms();
+                a.gone = Some(t);
+                a.view.status = "idle".into();
+                a.view.tool = None;
+                Some(t)
+            } else {
+                agents.remove(&id);
+                None
+            }
+        };
+        let alone = !self.agents.lock().unwrap().get(&id).is_some_and(|a| a.conns > 0);
+        // 断开的那条连接上的等待已经作废（tx 关了）；Agent 整个没连接了，它的等待全清掉
+        self.waiters.lock().unwrap().retain(|w| !w.tx.is_closed() && !(alone && w.agent == id));
+        if let Some(t) = linger {
+            let host = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(LINGER).await;
+                let expired = {
+                    let mut agents = host.agents.lock().unwrap();
+                    let expired = agents.get(&id).is_some_and(|a| a.conns == 0 && a.gone == Some(t));
+                    if expired {
+                        agents.remove(&id);
+                    }
+                    expired
+                };
+                if expired {
+                    host.emit_agents();
+                }
+            });
+        }
     }
 
     fn name_agent(&self, id: u64, client: &Value) {
@@ -295,6 +376,7 @@ impl Host {
             }
             if let Some(a) = agents.get_mut(&id) {
                 a.view.name = name;
+                a.named = true;
             }
         }
         self.emit_agents();
@@ -303,7 +385,7 @@ impl Host {
     // ── 状态 ────────────────────────────────────────────
 
     pub fn views(&self) -> Vec<AgentView> {
-        let mut v: Vec<AgentView> = self.agents.lock().unwrap().values().map(|a| a.view.clone()).collect();
+        let mut v: Vec<AgentView> = self.agents.lock().unwrap().values().filter(|a| a.named).map(|a| a.view.clone()).collect();
         v.sort_by_key(|a| a.id);
         v
     }

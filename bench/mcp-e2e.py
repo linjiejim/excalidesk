@@ -1,5 +1,6 @@
 #!/usr/bin/env python3 -I
 """MCP 端到端自测：真 App + 真 `excalidesk --mcp`，扮演 Agent 走一遍「画 → 用户批注 → 发回 → 改 → 处理批注」。
+最后一节换成命令行（`excalidesk <tool> …`，skill 用的那条路）再走一遍，外加 install / uninstall。
 
 用临时工作区、临时状态文件和单独的 socket，不碰正在用的 Excalidesk。App 以 --mcp-selftest 启动：
 Agent 一调用 wait_for_feedback，前端就替用户给 id 为 login 的元素加一条批注并点「发回」。
@@ -188,6 +189,12 @@ try:
     err, t, _ = a.call("update_elements", {"path": path, "updates": [{"id": "phone", "text": ""}]})
     ph = next((e for e in js(a.call("read_drawing", {"path": path})[1])["elements"] if e["id"] == "phone"), {})
     step("update_elements：空字符串去掉标签", not err and "text" not in ph, t[0][:160])
+    # 改形状的描边色：标签跟着变（和在 Excalidraw 里选中形状改颜色一样）；字段全没生效的不算 updated
+    err, t, _ = a.call("update_elements", {"path": path, "updates": [{"id": "login", "strokeColor": "#2f9e44"}, {"id": "home", "foo": 1}]})
+    r = js(t) if not err else {}
+    lbl = next((e for e in json.loads(Path(path).read_text())["elements"] if e.get("containerId") == "login" and not e.get("isDeleted")), {})
+    step("update_elements：形状改描边色，标签跟着变", not err and lbl.get("strokeColor") == "#2f9e44", lbl.get("strokeColor"))
+    step("update_elements：字段全没生效的不算 updated", r.get("updated") == ["login"] and [i["id"] for i in r.get("ignored", [])] == ["home"], r)
     err, t, _ = a.call("delete_elements", {"path": path, "ids": [c.get("id", "?")]})
     step("delete_elements 不许删用户批注", err and "resolve_comments" in t[0], t)
     err, t, _ = a.call("resolve_comments", {"path": path, "comments": [{"id": c.get("id", "?"), "reply": "made it green"}]})
@@ -346,6 +353,94 @@ try:
     step("改名后 Agent 用新路径照常读", not a.call("read_drawing", {"path": str(newp)})[0], str(newp))
     b.close()
     a.close()
+    time.sleep(0.5)
+
+    # ── 命令行：一次调用一条短连接，同一个 Agent 会话的多次调用算一个 Agent ──
+    CLI_ENV = {k: v for k, v in ENV.items() if k not in ("CODEX_THREAD_ID", "EXCALIDESK_AGENT", "EXCALIDESK_SESSION")}
+    CLI_ENV.update({"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": f"e2e-cli-{os.getpid()}", "TMPDIR": f"{TMP}/"})
+
+    def cli(*args, stdin=None, env=None, timeout=120):
+        r = subprocess.run([str(EXE), *args], input=stdin, capture_output=True, text=True, env=env or CLI_ENV, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+
+    def cli_bg(*args, stdin=None):
+        pr = subprocess.Popen([str(EXE), *args], stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=CLI_ENV)
+        if stdin is not None:
+            pr.stdin.write(stdin)
+            pr.stdin.close()
+        return pr
+
+    code, out, _ = cli("tools")
+    step("命令行 tools 列出 11 个工具", code == 0 and all(f"{t} " in out for t in tools), out[:120])
+    code, out, _ = cli("tools", "draw")
+    step("命令行 tools draw：说明 + 参数", code == 0 and "skeleton format" in out and "elements: array (required)" in out, out[-120:])
+    code, out, _ = cli("help")
+    step("命令行 help：协作流程 + 用法", code == 0 and out.startswith("Excalidesk is") and "excalidesk <tool>" in out, out[:80])
+    code, _, err = cli("drw")
+    step("命令行：拼错的命令退出码 2", code == 2 and "unknown command" in err, err)
+
+    code, out, err = cli("open_drawing", "create=cli-demo")
+    cp = json.loads(out)["path"] if code == 0 else ""
+    step("命令行 open_drawing（key=value）", code == 0 and cp.endswith("/cli-demo.excalidraw"), out or err)
+    els = {"path": cp, "frame": "CLI", "style": "clean", "elements": [
+        {"type": "rectangle", "id": "card", "x": 0, "y": 0, "width": 300, "height": 200},
+        {"type": "rectangle", "id": "cta", "x": 40, "y": 130, "width": 220, "height": 44, "label": {"text": "Start"}}]}
+    code, out, err = cli("draw", "-", stdin=json.dumps(els))
+    step("命令行 draw（stdin 传 JSON）", code == 0 and "cta" in json.loads(out)["created"], out[:160] or err)
+
+    # 两次调用同时跑：还是同一个 Agent（作者都是 Claude Code，不会冒出 Claude Code 2）
+    p1 = cli_bg("draw", "-", stdin=json.dumps({"path": cp, "frame": "CLI", "elements": [{"type": "text", "id": "t1", "x": 20, "y": 20, "text": "one"}]}))
+    p2 = cli_bg("draw", "-", stdin=json.dumps({"path": cp, "frame": "CLI", "elements": [{"type": "text", "id": "t2", "x": 20, "y": 60, "text": "two"}]}))
+    p1.wait(60)
+    p2.wait(60)
+    code, out, _ = cli("read_drawing", f"path={cp}")
+    by = {e["id"]: e.get("by") for e in (json.loads(out) if code == 0 else {}).get("elements", [])}
+    step("命令行：并行的两次调用算同一个 Agent", p1.returncode == 0 and p2.returncode == 0 and by.get("t1") == by.get("t2") == by.get("cta") == "Claude Code", by)
+
+    code, out, _ = cli("render_drawing", f"path={cp}", "frame=CLI")
+    img = next((ln[len("image: "):] for ln in out.splitlines() if ln.startswith("image: ")), "")
+    step("命令行 render_drawing：PNG 存成文件", code == 0 and img and Path(img).read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", out)
+
+    code, out, _ = cli("get_feedback", f"path={cp}")
+    fb = json.loads(out) if code == 0 else {}
+    step("命令行：跨进程基线接得上，自己画的不算改动", fb.get("changes") is not None and not any(fb["changes"].values()), fb.get("changes"))
+
+    # 后台等反馈，不带 path（靠 host 记住这个会话碰过的图）：自测钩子替用户给 cta 加批注并点「发回」。
+    # 等的同时再调一次别的工具，等待不能被打断
+    w = cli_bg("wait_for_feedback", "timeout_seconds=60")
+    time.sleep(0.3)
+    code2, _, _ = cli("list_drawings")
+    out, err = w.communicate(timeout=90)
+    fb = json.loads(out.split("\nimage: ")[0]) if w.returncode == 0 and out.lstrip().startswith("{") else {}
+    c = (fb.get("comments") or [{}])[0]
+    step("命令行 wait_for_feedback（后台、不带 path）收到批注", fb.get("sent") is True and c.get("text") == "cli works" and c.get("targets", [{}])[0].get("id") == "cta", out[:300] or err)
+    step("命令行 wait_for_feedback 附带 PNG 文件，等待中别的调用照常", "image: " in out and code2 == 0, out[-160:])
+
+    rf = TMP / "resolve.json"
+    rf.write_text(json.dumps({"comments": [{"id": c.get("id"), "reply": "done"}]}))
+    code, out, err = cli("resolve_comments", f"path={cp}", f"@{rf}")
+    step("命令行 resolve_comments（@file 传参）", code == 0 and json.loads(out)["resolved"] == [c.get("id")], out or err)
+    code, out, err = cli("read_drawing", "path=/nope/none")
+    step("命令行：工具报错进 stderr、退出码 1", code == 1 and not out and "doesn't exist" in err, err)
+
+    cx = {**CLI_ENV, "CODEX_THREAD_ID": f"e2e-codex-{os.getpid()}"}
+    cli("draw", "-", stdin=json.dumps({"path": cp, "elements": [{"type": "text", "id": "cx", "x": 500, "y": 0, "text": "codex"}]}), env=cx)
+    code, out, _ = cli("read_drawing", f"path={cp}")
+    by = {e["id"]: e.get("by") for e in (json.loads(out) if code == 0 else {}).get("elements", [])}
+    step("命令行：在 Codex 里跑认成 Codex", by.get("cx") == "Codex", by.get("cx"))
+
+    home = TMP / "home"
+    (home / ".claude").mkdir(parents=True)
+    henv = {**CLI_ENV, "HOME": str(home)}
+    code, out, err = cli("install", env=henv)
+    link = home / ".local/bin/excalidesk"
+    step("命令行 install：PATH 链接 + skill", code == 0 and link.is_symlink() and Path(os.readlink(link)) == EXE.resolve()
+         and (home / ".agents/skills/excalidesk/SKILL.md").exists() and (home / ".claude/skills/excalidesk").is_symlink(), out or err)
+    r = subprocess.run([str(link)], capture_output=True, text=True, env=henv, timeout=20)
+    step("通过链接不带参数运行：打印帮助，不起窗口", r.returncode == 0 and "excalidesk <tool>" in r.stdout, r.stdout[:80])
+    code, out, err = cli("uninstall", env=henv)
+    step("命令行 uninstall 收干净", code == 0 and not link.is_symlink() and not (home / ".agents/skills/excalidesk").exists() and not (home / ".claude/skills/excalidesk").is_symlink(), out or err)
 finally:
     app.terminate()
     try:

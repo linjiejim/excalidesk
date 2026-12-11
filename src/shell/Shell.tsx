@@ -515,11 +515,13 @@ function SlashWrap({ text }: { text: string }) {
   );
 }
 
+/** 第一条是 Skill + 命令行（所有 Agent 通用、会话里只占一行描述），后面是给单个 Agent 加 MCP */
 function mcpCommands(exePath: string): [string, string][] {
   const exe = exePath.includes(" ") ? `"${exePath}"` : exePath;
   return [
-    ["Claude Code", `claude mcp add excalidesk -s user -- ${exe} --mcp`],
-    ["Codex", `codex mcp add excalidesk -- ${exe} --mcp`],
+    ["Skill", `${exe} install`],
+    ["Claude Code · MCP", `claude mcp add excalidesk -s user -- ${exe} --mcp`],
+    ["Codex · MCP", `codex mcp add excalidesk -- ${exe} --mcp`],
   ];
 }
 

@@ -35,6 +35,7 @@ export async function initAgents() {
     if (MCP_SELFTEST) {
       void playUser(e.payload);
       void playRename(e.payload);
+      void playCli(e.payload);
     }
   });
   await listen<{ path: string; agent: string }>("mcp-feedback-read", (e) => toast(t("agent.read", { agent: e.payload.agent })));
@@ -472,6 +473,8 @@ async function update(a: { path: string; agent: string; updates: any[] }) {
   // 挪页时它的备注跟着走（这一批里也明确挪了备注的除外）
   const notesOf = new Map(slidesOf(cur).map((sl) => [sl.frame.id, sl.notes]));
   const named = new Set(a.updates.map((u) => u?.id));
+  // 字段全没生效的：不动它，也不报成「改了」
+  const noop = new Set<string>();
   for (const u0 of a.updates) {
     let el = u0?.id ? get(u0.id) : undefined;
     if (!el || el.isDeleted) {
@@ -502,6 +505,10 @@ async function update(a: { path: string; agent: string; updates: any[] }) {
       }
       else drop(["order"], 'order is "back" or "front"');
     }
+    if (!Object.keys(u).some((k) => k !== "id")) {
+      noop.add(u0.id);
+      continue;
+    }
     const patch: Record<string, any> = {};
     for (const k of [...STYLE_KEYS, ...ARROWHEADS]) if (k in u) patch[k] = u[k];
     if ("name" in u) patch.name = u.name;
@@ -512,6 +519,11 @@ async function update(a: { path: string; agent: string; updates: any[] }) {
     patch.x = el.x + dx;
     patch.y = el.y + dy;
     changed.set(el.id, bump(el, patch));
+    // 标签的颜色、透明度跟着形状 / 箭头走（和在 Excalidraw 里选中形状改颜色一样）
+    const tint: Record<string, any> = {};
+    for (const k of ["strokeColor", "opacity"]) if (k in patch) tint[k] = patch[k];
+    const label = Object.keys(tint).length && el.type !== "text" ? boundTextOf(changed.get(el.id)!, view) : null;
+    if (label) changed.set(label.id, bump(get(label.id)!, tint));
     if (dx || dy) {
       // 标签跟着容器走，frame 里的东西跟着 frame 走（包括这一批里刚加的标签）
       const added = [...changed.values()].filter((e) => !byId.has(e.id) && !e.isDeleted);
@@ -567,11 +579,12 @@ async function update(a: { path: string; agent: string; updates: any[] }) {
     // 新加的标签不在 cur 里，所以交出去的是 changed 本身
     const pick = (side: string) => [...sides].filter(([, v]) => v === side).map(([id]) => id);
     await s.applyAgent([...changed.values()], {}, a.agent, sides.size ? { back: pick("back"), front: pick("front") } : undefined);
-    banner(s, a.agent, t("agent.changed", { n: a.updates.length - missing.length }));
   }
+  const updated = a.updates.map((u) => u?.id).filter((id) => id && !missing.includes(id) && !noop.has(id));
+  if (changed.size) banner(s, a.agent, t("agent.changed", { n: updated.length }));
   return {
     ids: [...changed.keys()],
-    updated: a.updates.map((u) => u?.id).filter((id) => id && !missing.includes(id)),
+    updated,
     missing,
     ...(ignored.length ? { ignored } : {}),
   };
@@ -689,6 +702,30 @@ async function playRename(agents: AgentView[]) {
   await renamePath(from, "renamed");
   for (let i = 0; i < 50 && !getState().agents.some((x) => x.files.includes(to)); i++) await new Promise((r) => setTimeout(r, 100));
   await sendToAgent(to);
+}
+
+/** 第三幕：命令行的 Agent（短连接）在后台等 cli-demo 时，替用户给 cta 加批注并点「发回」（只演一次）。
+ *  命令行的 wait_for_feedback 不带 path，靠 host 记住这个 Agent 会话碰过的图才唤醒得到 */
+let cliOnce = false;
+async function playCli(agents: AgentView[]) {
+  const a = agents.find((x) => x.status === "waiting" && x.files.some((f) => f.endsWith("/cli-demo.excalidraw")));
+  if (!a || cliOnce) return;
+  cliOnce = true;
+  const path = a.files.find((f) => f.endsWith("/cli-demo.excalidraw"))!;
+  await activate(path);
+  let s = sessions.get(path);
+  for (let i = 0; i < 50 && !s?.api; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    s = sessions.get(path);
+  }
+  if (!s?.api) return;
+  const target = (s.api.getSceneElements() as El[]).find((e) => e.id === "cta");
+  s.api.updateScene({ appState: { selectedElementIds: target ? { [target.id]: true } : {} }, captureUpdate: CaptureUpdateAction.NEVER });
+  await new Promise((r) => setTimeout(r, 150));
+  startComment(s);
+  commitComment("cli works");
+  await new Promise((r) => setTimeout(r, 300));
+  await sendToAgent(path);
 }
 
 // ── 用户这一侧：批注、发回 ─────────────────────────────

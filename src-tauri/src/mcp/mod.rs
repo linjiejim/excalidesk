@@ -5,10 +5,13 @@
 //!   第一次真正调用工具时才连 App（没开就拉起来），所以每开一个 Claude Code 会话不会顺带打开 App。
 //! - App 里的 host.rs：监听 Unix socket，一条连接 = 一个 Agent。工具逻辑、文档状态、批注、基线都在这里；
 //!   需要 Excalidraw 本身的事（把简化元素转成真实元素、Mermaid、渲染 PNG、放进画布）交给前端。
+//! - `excalidesk <tool> …`（cli.rs）：给 skill 用的命令行，一次调用一条短连接；握手带 `session`，
+//!   同一个 Agent 会话的多次调用在 host 里算同一个 Agent。
 //!
 //! socket 上是一行一个 JSON 的消息（Up / Down）。
 
 pub mod bridge;
+pub mod cli;
 pub mod host;
 pub mod scene;
 
@@ -34,7 +37,12 @@ pub fn socket_path() -> PathBuf {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum Up {
-    Hello { client: Value },
+    /// `session`：命令行带上 Agent 自己的会话 id，同一个 session 的多条连接算同一个 Agent（MCP 不带）
+    Hello {
+        client: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
     Call { id: u64, tool: String, args: Value },
     Cancel { id: u64 },
 }
@@ -116,14 +124,14 @@ pub struct DrawArgs {
     pub path: String,
     /// Elements in Excalidraw skeleton format (see the tool description). Coordinates are relative to the origin.
     pub elements: Vec<Value>,
-    /// Put the elements in a frame with this name. An existing frame (name or id) gets them added inside, relative to its top-left; otherwise a new frame is placed to the right of the existing content.
+    /// Put the elements in a frame with this name. A new frame is placed to the right of the existing content and wraps the elements with a 48 px margin. An existing frame (name or id) grows to fit; without `at`, the elements go below what's already inside it.
     pub frame: Option<String>,
-    /// Origin in scene coordinates. Default: to the right of the existing content (or the frame's top-left). Not with `slide`.
+    /// Origin in scene coordinates (read_drawing gives frames' x, y). Default: to the right of the existing content, or below the contents of an existing `frame`. Not with `slide`.
     pub at: Option<Point>,
     pub style: Option<Style>,
-    /// Draw on a presentation slide: `frame` names an existing slide, or a new 1920×1080 slide with that name (default "Slide n") is added after the last one. Element coordinates are then relative to the slide's top-left. Slides never grow; anything sticking out comes back in `overflow`. `elements` may be empty (just add the slide or set its notes).
+    /// Draw on a presentation slide. Every frame is a slide, played left to right, row by row; the user presents with ⌥⌘P and exports a PDF. `frame` names an existing slide, or a new 1920×1080 slide with that name (default "Slide n") is added after the last one. Coordinates are relative to the slide's top-left: keep a ~100 px margin, body text fontSize 32+ and titles 64+, style "clean", one draw call per slide. Slides never grow: fix anything listed in `overflow`, then render_drawing each slide by its frame name. `elements` may be empty (just add the slide or set its notes).
     pub slide: Option<bool>,
-    /// Speaker notes for this slide (needs `slide`). Creates the notes frame under the slide, or replaces its text.
+    /// Speaker notes for this slide (needs `slide`), kept in a frame under the slide and not shown to the audience. Creates it, or replaces its text. read_drawing lists the slides in order with their notes.
     pub notes: Option<String>,
 }
 
@@ -143,7 +151,7 @@ pub struct MermaidArgs {
 #[derive(Deserialize, JsonSchema, Serialize)]
 pub struct UpdateArgs {
     pub path: String,
-    /// [{"id": "...", ...fields to change}]. Fields: x, y, width, height (scene coordinates), text (a text element's text, or a shape's/arrow's label), strokeColor, backgroundColor, fillStyle, strokeStyle, strokeWidth, roughness, opacity, fontSize, link, name (frames), locked, startArrowhead / endArrowhead (arrows and lines: "arrow", "triangle", "dot", "bar", null…), order ("back" sends it behind everything else in its frame, "front" brings it on top). Moving a shape moves its label; moving a frame moves what's inside. Frames have no fill: for a background, draw a rectangle inside and give it order "back". Fields that had no effect come back in `ignored` with the reason.
+    /// [{"id": "...", ...fields to change}]. Fields: x, y, width, height (scene coordinates), text (a text element's text, or a shape's/arrow's label), strokeColor, backgroundColor, fillStyle, strokeStyle, strokeWidth, roughness, opacity, fontSize, link, name (frames), locked, startArrowhead / endArrowhead (arrows and lines: "arrow", "triangle", "dot", "bar", null…), order ("back" sends it behind everything else in its frame, "front" brings it on top). Moving a shape moves its label, and its label takes the shape's strokeColor and opacity; moving a frame moves what's inside. Frames have no fill: for a background, draw a rectangle inside and give it order "back". Fields that had no effect come back in `ignored` with the reason.
     pub updates: Vec<Value>,
 }
 
@@ -184,17 +192,15 @@ pub struct ResolveArgs {
     pub comments: Vec<ResolveItem>,
 }
 
-pub const INSTRUCTIONS: &str = "Excalidesk is the user's Excalidraw desktop app (macOS). Use it to sketch ideas, flows, architectures and UI prototypes that the user sees live, then reads, edits and annotates.
+/// MCP 的服务器说明，也是 `excalidesk help` 的前半段。每个接了 MCP 的会话都背着它，只留必须一开始就知道的；
+/// 某个工具 / 参数的细节写进它自己的说明（用到才加载）。
+pub const INSTRUCTIONS: &str = "Excalidesk is the user's Excalidraw desktop app (macOS): sketch ideas, flows, architectures and UI prototypes that the user sees live, edits and annotates.
 
-Loop: open_drawing (create one, or open an existing drawing) → draw / draw_mermaid, one idea or option per frame → render_drawing to check it looks right → tell the user it's ready and call wait_for_feedback (or get_feedback once they say they've annotated) → act on their comments and edits → resolve_comments with a short reply → repeat.
+Loop: open_drawing (create or open) → draw / draw_mermaid, one idea or option per frame → render_drawing to check it → tell the user it's ready, then wait_for_feedback (or get_feedback once they say they've annotated) → act on their comments and edits → resolve_comments with a short reply → repeat.
 
-The user annotates by pinning comment notes to elements (they show up in get_feedback with the elements they point at) and by editing the drawing directly (reported as added / modified / removed elements). Don't delete or rewrite their comments; resolve them.
+The user's comments are notes pinned to elements: never delete or rewrite them, resolve them. Paths are absolute or relative to a workspace folder (list_drawings).
 
-Paths are absolute or relative to a workspace folder (list_drawings shows them). Several agents may work at once, each on its own drawing; drawings you touch open in background tabs and your changes are saved like the user's own, with an undo for them.
-
-Prefer draw_mermaid for flowcharts, sequence, class, ER and state diagrams. Use draw with style \"clean\" for UI wireframes, \"sketch\" for loose ideas. Keep text short; leave space between frames.
-
-Presentations: every frame is a slide, played left to right, row by row (the user presents with ⌥⌘P and exports a PDF). Make one draw call per slide with slide: true, a short frame name and style \"clean\"; coordinates are inside the 1920×1080 slide, so keep a ~100 px margin, body text at fontSize 32 or more and titles at 64 or more. Put speaker notes in `notes` (they go in a frame under the slide and are not shown to the audience). Fix anything listed in `overflow`, then render_drawing each slide by its frame name. read_drawing lists the slides in order, with their notes.";
+Prefer draw_mermaid for flowcharts, sequence, class, ER and state diagrams; draw with style \"clean\" for UI wireframes and slides (slide: true), \"sketch\" for loose ideas. Keep text short; leave space between frames.";
 
 pub struct ToolDef {
     pub name: &'static str,
@@ -204,7 +210,42 @@ pub struct ToolDef {
 }
 
 fn schema<T: JsonSchema>() -> Value {
-    serde_json::to_value(schemars::schema_for!(T)).unwrap_or_default()
+    let mut v = serde_json::to_value(schemars::schema_for!(T)).unwrap_or_default();
+    slim(&mut v);
+    v
+}
+
+/// schemars 的输出去掉模型用不上的部分：`$schema`、`title`、`format`，以及 `Option<T>` 写成的「T 或 null」
+/// （缺省就是没给，serde 照样接受 null）。`properties` / `$defs` 的键是字段名，不当成关键字删。
+fn slim(v: &mut Value) {
+    let Value::Object(m) = v else { return };
+    for k in ["$schema", "title", "format"] {
+        m.remove(k);
+    }
+    if let Some(Value::Array(alts)) = m.get("anyOf") {
+        let rest: Vec<&Value> = alts.iter().filter(|a| a.get("type").and_then(Value::as_str) != Some("null")).collect();
+        if rest.len() == 1 && alts.len() == 2 {
+            if let Value::Object(inner) = rest[0].clone() {
+                m.remove("anyOf");
+                for (k, x) in inner {
+                    m.entry(k).or_insert(x);
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(ts)) = m.get("type") {
+        let rest: Vec<Value> = ts.iter().filter(|t| t.as_str() != Some("null")).cloned().collect();
+        if rest.len() < ts.len() {
+            m.insert("type".into(), if rest.len() == 1 { rest[0].clone() } else { Value::Array(rest) });
+        }
+    }
+    for (k, x) in m.iter_mut() {
+        match (k.as_str(), x) {
+            ("properties" | "$defs", Value::Object(fields)) => fields.values_mut().for_each(slim),
+            (_, Value::Array(items)) => items.iter_mut().for_each(slim),
+            (_, x) => slim(x),
+        }
+    }
 }
 
 const DRAW_DESC: &str = r##"Add elements to a drawing. It opens in a background tab if needed; the user sees the result live and can undo it.
@@ -240,7 +281,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "render_drawing",
-            description: "Render a drawing (or one frame, or some elements) to a PNG so you can see it, the user's comment notes included.",
+            description: "Render a drawing (or one frame, or some elements) to a PNG so you can see it, the user's comment notes included. One frame is cropped to the frame, so notes pinned outside it don't show; render the whole drawing to see them.",
             schema: schema::<RenderArgs>,
             read_only: true,
         },
@@ -271,7 +312,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "wait_for_feedback",
-            description: "Wait until the user presses \"Send to agent\" in Excalidesk (for this drawing, or for any drawing you've worked on when path is left out), then return what get_feedback returns plus a PNG. Use it after presenting a proposal the user wants to review. Returns \"no feedback yet\" after timeout_seconds; call it again to keep waiting.",
+            description: "Wait until the user presses \"Send to agent\" in Excalidesk (for this drawing, or for any drawing you've worked on when path is left out), then return what get_feedback returns plus a PNG. Use it after presenting a proposal the user wants to review. Returns \"No feedback yet\" after timeout_seconds; call it again to keep waiting.",
             schema: schema::<WaitArgs>,
             read_only: true,
         },
@@ -295,9 +336,30 @@ mod tests {
     }
 
     #[test]
+    fn schemas_are_slim() {
+        for t in super::tools() {
+            let s = (t.schema)().to_string();
+            for junk in ["\"$schema\"", "\"format\"", "\"null\"", "\"title\""] {
+                assert!(!s.contains(junk), "{} still has {junk}: {s}", t.name);
+            }
+        }
+        let draw = super::tools().into_iter().find(|t| t.name == "draw").unwrap();
+        let s = (draw.schema)();
+        assert_eq!(s["required"], serde_json::json!(["path", "elements"]));
+        assert_eq!(s["properties"]["at"]["$ref"], "#/$defs/Point");
+        assert_eq!(s["properties"]["frame"]["type"], "string");
+        assert_eq!(s["$defs"]["Point"]["properties"]["x"]["type"], "number");
+    }
+
+    #[test]
     fn wire_roundtrip() {
         let up: super::Up = serde_json::from_str(r#"{"t":"call","id":3,"tool":"draw","args":{}}"#).unwrap();
         assert!(matches!(up, super::Up::Call { id: 3, .. }));
+        // 老的 bridge 不带 session；新的命令行带
+        let up: super::Up = serde_json::from_str(r#"{"t":"hello","client":{"name":"codex"}}"#).unwrap();
+        assert!(matches!(up, super::Up::Hello { session: None, .. }));
+        let s = serde_json::to_string(&super::Up::Hello { client: serde_json::json!({}), session: Some("t1".into()) }).unwrap();
+        assert!(s.contains(r#""session":"t1""#));
         let s = serde_json::to_string(&super::Down::Push { content: "x".into(), meta: serde_json::json!({}) }).unwrap();
         assert!(s.contains(r#""t":"push""#));
     }

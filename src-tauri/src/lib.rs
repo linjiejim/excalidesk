@@ -647,6 +647,10 @@ pub fn run() {
             if !o.bench && !o.selftest {
                 tauri::async_runtime::spawn(host.listen());
             }
+            // 装过的 Agent skill 跟着 App 更新（自测用的临时实例不动用户的文件）
+            if !o.bench && !o.selftest && !o.mcp_selftest {
+                std::thread::spawn(mcp::cli::refresh_installed_skill);
+            }
             app.set_menu(menu::build(app.handle(), "zh")?)?;
             app.on_menu_event(|app, ev| {
                 let _ = app.emit("menu", ev.id().0.clone());

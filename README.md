@@ -7,7 +7,7 @@
 - **120Hz**：解除 WKWebView 默认的 60fps 限制，ProMotion 屏上平移、手绘和 Chrome 一样跟手
 - **增量保存**：编辑时只把变了的元素交给 Rust，大图保存不卡主线程
 - **本地历史版本**：自动留档，合并前先备份，一键恢复或另存为副本
-- **和 Agent 协作（MCP）**：Claude Code、Codex 在图上画原型和方案，你改图或按 C 钉批注，点「发回」让它接着改；多个 Agent 可同时改不同的图，侧边栏和标签上的小点标出哪张图有 Agent 在用
+- **和 Agent 协作（Skill / MCP）**：Claude Code、Codex 在图上画原型和方案，你改图或按 C 钉批注，点「发回」让它接着改；多个 Agent 可同时改不同的图，侧边栏和标签上的小点标出哪张图有 Agent 在用
 - **演示**：每个 frame 是一页，⌥⌘P 全屏放映（方向键翻页、K 激光笔、N 看备注），演讲者备注放在页下方的备注 frame 里；导出 PDF 一页一张。Agent 可以直接画一整套幻灯片
 - **边界情况都兜住**：iCloud 冲突版本自动合并；文件在外部被删除或移走时暂停保存，不会把它写回来
 - **iPhone 预览**（`mobile/`，Expo）：选 iCloud 云盘里的文件夹就能看，渲染和桌面端一模一样，双指缩放、按页看幻灯片和备注、搜图里的文字；只看不改（[mobile/README.md](mobile/README.md)）
@@ -24,11 +24,13 @@
 
 ## Agent 协作
 
-在标签栏右侧的「接入 Agent」，或设置（⌘,）→ Agent 里复制接入命令，比如：
+在标签栏右侧的「接入 Agent」，或设置（⌘,）→ Agent 里复制接入命令。推荐装成 skill，Claude Code、Codex 等都能用，会话里平时只占一行描述：
 
 ```bash
-claude mcp add excalidesk -s user -- /Applications/Excalidesk.app/Contents/MacOS/excalidesk --mcp
+/Applications/Excalidesk.app/Contents/MacOS/excalidesk install
 ```
+
+也可以给单个 Agent 加 MCP：`claude mcp add excalidesk -s user -- /Applications/Excalidesk.app/Contents/MacOS/excalidesk --mcp`。
 
 之后让 Agent「在 Excalidesk 里画个方案」即可。它画完会等你：在图上直接改，或选中元素按 **C** 写批注，再点底部的「发回」。发回只由你手动点。Agent 只能碰工作区里的图，碰过的图在后台标签打开，不打断你手上的那张。详见 [docs/mcp.md](docs/mcp.md)。
 

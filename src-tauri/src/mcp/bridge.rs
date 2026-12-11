@@ -91,7 +91,7 @@ impl Link {
             alive: true.into(),
         });
         let client = peer.peer_info().map(|i| serde_json::to_value(&i.client_info).unwrap_or_default()).unwrap_or(json!({}));
-        conn.send(&Up::Hello { client }).await?;
+        conn.send(&Up::Hello { client, session: None }).await?;
         let reader_conn = conn.clone();
         let peer = peer.clone();
         tokio::spawn(async move {
@@ -119,10 +119,16 @@ impl Link {
     }
 }
 
-async fn connect_or_launch() -> Result<UnixStream, String> {
+/// 命令行（cli.rs）也用：连上正在运行的 App，没开就拉起来等它监听
+pub(crate) async fn connect_or_launch() -> Result<UnixStream, String> {
     let path = socket_path();
-    if let Ok(s) = UnixStream::connect(&path).await {
-        return Ok(s);
+    match UnixStream::connect(&path).await {
+        Ok(s) => return Ok(s),
+        // 沙箱（比如 Codex 默认的 workspace-write）不许连本地 socket：别去拉 App、干等 30 秒，直接说清楚
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err("A sandbox blocked the connection to Excalidesk (operation not permitted). Run this command outside the sandbox: in Codex, rerun it with escalated permissions, or allow network access in the sandbox.".into())
+        }
+        Err(_) => {}
     }
     launch_app()?;
     for _ in 0..120 {
@@ -136,7 +142,8 @@ async fn connect_or_launch() -> Result<UnixStream, String> {
 
 /// 在 .app 里：`open -g` 拉起（不抢前台）；开发构建：直接起同一个二进制
 fn launch_app() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // 从 ~/.local/bin/excalidesk 这类软链接调起时，先解析成 .app 里的真实路径
+    let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| e.to_string())?;
     let bundle: Option<PathBuf> = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(PathBuf::from);
     let mut cmd = match bundle {
         Some(b) => {

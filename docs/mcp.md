@@ -1,12 +1,20 @@
-# Agent 协作（MCP）
+# Agent 协作（Skill / MCP）
 
-2026-11-11 · 0.5.0 起
+2026-11-11 · 0.5.0 起；命令行和 skill 2026-12-11 · 0.11.0 起（[specs/20261211-agent-cli.md](specs/20261211-agent-cli.md)）
 
-Claude Code、Codex 等 Agent 通过 MCP 在 Excalidesk 里画原型、呈现方案；用户在图上直接改或钉批注，点「发回」后 Agent 收到反馈，接着调整或落地。双向，但**发回永远由用户手动点**，不会自动发送。
+Claude Code、Codex 等 Agent 通过 skill + 命令行或 MCP 在 Excalidesk 里画原型、呈现方案；用户在图上直接改或钉批注，点「发回」后 Agent 收到反馈，接着调整或落地。双向，但**发回永远由用户手动点**，不会自动发送。
 
 ## 接入
 
-标签栏右侧的「接入 Agent」，或设置（⌘,）→ Agent，可以复制接入命令。路径是本机 App 的实际位置：
+标签栏右侧的「接入 Agent」，或设置（⌘,）→ Agent，可以复制接入命令。路径是本机 App 的实际位置。
+
+推荐 skill：运行一次，所有能跑 shell 的 Agent（Claude Code、Codex 等）都能用，会话里平时只占 skill 的一行描述：
+
+```bash
+/Applications/Excalidesk.app/Contents/MacOS/excalidesk install
+```
+
+也可以给单个 Agent 加 MCP（Claude Code 的 channels 提醒只有 MCP 有）：
 
 ```bash
 claude mcp add excalidesk -s user -- /Applications/Excalidesk.app/Contents/MacOS/excalidesk --mcp
@@ -15,6 +23,8 @@ claude mcp add excalidesk -s user -- /Applications/Excalidesk.app/Contents/MacOS
 ```bash
 codex mcp add excalidesk -- /Applications/Excalidesk.app/Contents/MacOS/excalidesk --mcp
 ```
+
+两种都装会重复占上下文，装了 skill 就把 MCP 去掉（`claude mcp remove excalidesk -s user`、`codex mcp remove excalidesk`）。
 
 App 没开也没关系：Agent 第一次调用工具时会在后台把它拉起来。设置里能一键关掉 Agent 访问（关掉后所有调用都被拒绝），也能看到当前连着哪些 Agent、各自在干什么。
 
@@ -40,16 +50,33 @@ Agent 没在等时点「发回」：先记下来，下次 `wait_for_feedback` / 
 | `list_drawings` | 工作区里的图（新的在前）和已打开的标签 |
 | `open_drawing` | 打开或新建（`create` + 可选 `dir`），默认后台标签 |
 | `read_drawing` | 紧凑 JSON：frames、元素 `{id,type,x,y,w,h,text,…,by}`、批注、`slides`（按放映顺序，带演讲者备注）；并把当前状态记为「看过」 |
-| `render_drawing` | 整张 / 一个 frame / 几个元素 → PNG |
+| `render_drawing` | 整张 / 一个 frame / 几个元素 → PNG；一个 frame 按 frame 裁切，钉在 frame 外的批注便签不在图里 |
 | `draw` | Excalidraw skeleton 格式加元素：`frame` 自动排到已有内容右边，`style` 选 clean / sketch，箭头按 id 绑定；元素带 `"order":"back"` 放到最底层（底板、泳道）；删掉的元素的 id 可以再用。`slide: true` 画在幻灯片上，`notes` 写演讲者备注（见下文「演示文稿」） |
 | `draw_mermaid` | Mermaid → 可编辑元素（流程图、时序图等）；`slide: true` 放进一页幻灯片 |
-| `update_elements` | 改位置、尺寸、文字 / 标签、颜色样式、箭头头部、图层（`order`: front / back）、链接、frame 名；连着的箭头跟着重新走线；挪页时它的备注跟着走；没生效的字段放在 `ignored` 里并说明原因 |
+| `update_elements` | 改位置、尺寸、文字 / 标签、颜色样式、箭头头部、图层（`order`: front / back）、链接、frame 名；标签的描边色、透明度跟着形状走；连着的箭头跟着重新走线；挪页时它的备注跟着走；没生效的字段放在 `ignored` 里并说明原因，字段全没生效的元素不算进 `updated` |
 | `delete_elements` | 删元素（标签、frame 内容一起）；用户批注不许删 |
 | `get_feedback` | 上次看过之后用户的批注（`new` 没见过，`edited` 见过之后用户改了文字）和改动 |
 | `wait_for_feedback` | 等用户点「发回」，返回 get_feedback 的内容 + PNG；超时返回「还没有反馈」 |
 | `resolve_comments` | 标记批注已处理并回复 |
 
 写操作和用户自己的编辑走同一条保存路径（增量、原子写、历史留档），标签上会出现横幅「Claude Code 改了 n 个元素 · 撤销」。
+
+## 命令行（skill 用）
+
+```bash
+excalidesk help                 # 协作流程（就是 MCP 的服务器说明）+ 命令行用法
+excalidesk tools [<tool>]       # 工具列表；带名字时打印说明和参数（一行一个，比 JSON schema 短）
+excalidesk <tool> [参数…]       # 调工具
+excalidesk install | uninstall  # 装 / 卸命令行和 skill
+```
+
+- 参数按顺序合并：`key=value`、`{...}`、`@file.json`、`-`（stdin，只有写了 `-` 才读）。`key=value` 的值：schema 里是字符串的字段原样当字符串（`frame=2024` 不会变成数字），其他字段先按 JSON 解析。
+- 文本结果打到 stdout；图片存到 `$TMPDIR/excalidesk/<图名>-<时间>.png`，打印 `image: <路径>`。工具报错进 stderr、退出码 1；用法错误退出码 2。
+- 一次调用一条短连接。握手带 Agent 名和会话 id：Codex 取 `CODEX_THREAD_ID`，Claude Code 取 `CLAUDE_CODE_SESSION_ID`；别的 Agent 用 `--as <名字> --session <id>` 或 `EXCALIDESK_AGENT` / `EXCALIDESK_SESSION`。host 把同一个会话的连接挂到同一个 Agent 上（同一个名字、基线、「发回」记录、碰过的图），最后一条断开后还保留 10 分钟，所以底部 Agent 栏和小点不会一闪就没，不带 path 的 `wait_for_feedback` 也找得到碰过的图。
+- `wait_for_feedback` 默认等 1500 秒。Claude Code 里放后台跑，返回时会话被唤醒；别的 Agent 把 `timeout_seconds` 设得比 shell 的时限短，收到「No feedback yet」再调。在后台等的同时调别的工具不会打断等待，调完 Agent 回到「在等」。
+- `install`：`~/.local/bin/excalidesk` 软链接到 App 里的可执行文件；skill 写到 `~/.agents/skills/excalidesk/SKILL.md`（源文件是仓库里的 `skills/excalidesk/SKILL.md`，编进二进制）；有 `~/.claude` 时再建 `~/.claude/skills/excalidesk` 软链接。已经有别人的同名文件就不动，报出来。`uninstall` 只删自己装的。App 启动时发现装的 SKILL.md 是旧版就更新。
+- 通过 `~/.local/bin/excalidesk` 不带参数运行时打印帮助，不会在终端里再起一个窗口。
+- 沙箱：Codex 默认的 workspace-write 沙箱不许连本地 socket（connect 返回 EPERM），命令行立刻报「A sandbox blocked the connection…」，不去拉 App 干等。Codex 里让它以提权方式重跑这条命令（用户点一次同意），或者在 Codex 配置里给沙箱开网络（`sandbox_workspace_write.network_access = true`，实测开了就能连）。MCP 不受影响：MCP server 由 Codex 自己在沙箱外拉起。
 
 ## 图层和「没生效」
 
@@ -85,9 +112,12 @@ Agent 没在等时点「发回」：先记下来，下次 `wait_for_feedback` / 
 ## 架构
 
 ```
-Agent ──stdio MCP──▶ excalidesk --mcp ──Unix socket──▶ Excalidesk App ──事件──▶ 前端（Excalidraw）
+Agent ──stdio MCP──▶ excalidesk --mcp ─────┐
+                                           ├─Unix socket──▶ Excalidesk App ──事件──▶ 前端（Excalidraw）
+Agent ──shell──▶ excalidesk <tool> …（每次一条）┘
 ```
 
+- `excalidesk <tool> …`（`src-tauri/src/mcp/cli.rs`）：命令行，和 bridge 共用连接、拉起 App 的代码。说明文字不另写：流程是 `INSTRUCTIONS`，工具说明和参数来自 `tools()`。
 - `excalidesk --mcp`（`src-tauri/src/mcp/bridge.rs`）：用 rmcp 实现 stdio MCP server，只做转发。协议版本封顶 2025-11-25，声明实验能力 `claude/channel`；长时间等待时每 15 秒发一次 progress，避免 Claude Code 的 stdio 空闲超时。
 - socket：`~/Library/Application Support/dev.jim.excalidesk/mcp.sock`，权限 0600，可用 `EXCALIDESK_MCP_SOCKET` 覆盖（测试用）。线上格式是一行一个 JSON。已有一个 Excalidesk 在服务时，后开的（比如开发版）让出。
 - App 侧（`src-tauri/src/mcp/host.rs`）：路径检查、基线、等待和发回；需要画布的操作发事件给前端执行（`src/shell/agent.ts`），前端回 `mcp_reply`。
@@ -113,5 +143,6 @@ Agent ──stdio MCP──▶ excalidesk --mcp ──Unix socket──▶ Excal
 ## 没做
 
 - 自动发回（按要求不做）。
+- 命令行没有 channels 提醒：没有常驻连接。Agent 没在等时点「发回」照样记下来，下次 `get_feedback` / `wait_for_feedback` 看到 `sent: true`。
 - 批注的回复线程：现在是一条批注 + Agent 一句回复。
 - Windows / Linux：socket 路径和后台拉起 App 只写了 macOS。

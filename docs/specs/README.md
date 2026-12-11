@@ -9,4 +9,4 @@
 | [20261123-convert-shapes.md](20261123-convert-shapes.md) | 转换形状：文本、矩形、菱形、椭圆互转；Actions 栏按钮 + 浮层，Tab 循环，⇧R ⇧D ⇧O ⇧T | done（0.9.0） |
 | [20261124-fold-notes.md](20261124-fold-notes.md) | 批注收起成小圆点（⇧C，只改画布上的样子、不写文件）；选中批注按 C 改它，改了已处理的会重新打开；`get_feedback` 标 `edited` | done（0.9.0） |
 | [20261205-agent-presence.md](20261205-agent-presence.md) | 标签栏和侧边栏上「Agent 在用」的小点（工作中 / 等反馈 / 连着）；双击标签改名；历史版本改成画布右侧的浮层；改名时 MCP host 跟着换路径 | done（0.10.0） |
-| [20261211-agent-cli.md](20261211-agent-cli.md) | Agent 命令行 + skill：`excalidesk <tool> …`、install；同一个 Agent 会话的多次调用算一个 Agent；MCP 说明和 schema 瘦身 | confirmed |
+| [20261211-agent-cli.md](20261211-agent-cli.md) | Agent 命令行 + skill：`excalidesk <tool> …`、install；同一个 Agent 会话的多次调用算一个 Agent；MCP 说明和 schema 瘦身 | done（0.11.0） |
